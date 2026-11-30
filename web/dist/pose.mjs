@@ -16,7 +16,7 @@ export function parsePose(message) {
   const pose = JSON.parse(message);
   const vector = (value, length) => Array.isArray(value) && value.length === length && value.every(Number.isFinite);
   if (!pose || !Number.isFinite(pose.timestamp) || !vector(pose.position, 3) || !vector(pose.quaternion, 4)) {
-    throw new Error('Expected a timestamp, position [x,y,z], and quaternion [x,y,z,w].');
+    throw new Error('Expected a timestamp, position [x,y,z], and quaternion [w,x,y,z].');
   }
   const norm = Math.hypot(...pose.quaternion);
   if (!Number.isFinite(norm) || norm === 0) throw new Error('Invalid pose quaternion.');

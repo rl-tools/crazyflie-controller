@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from websockets.asyncio.client import connect
+from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 POSE_DIR = Path(__file__).resolve().parents[1]
@@ -21,16 +22,17 @@ from pose_server import PoseServer, encode_pose
 from vicon_poses import main as vicon_main, poses
 
 
-POSE = {"timestamp": 1789600000.125, "position": [1, 2, 3], "quaternion": [0, 0, 0, 1]}
+POSE = {"timestamp": 1789600000.125, "position": [1, 2, 3], "quaternion": [1, 0, 0, 0]}
 ORIGIN = "https://rc.rl.tools"
 
 
 class FormatTests(unittest.TestCase):
     def test_normalizes_quaternion_and_preserves_pose(self):
-        result = json.loads(encode_pose({**POSE, "quaternion": [0, 0, 2, 2]}))
+        result = json.loads(encode_pose({**POSE, "quaternion": [2, 0, 0, 2]}))
         self.assertEqual(result["position"], POSE["position"])
         self.assertEqual(result["timestamp"], POSE["timestamp"])
-        self.assertAlmostEqual(result["quaternion"][2], 2 ** -0.5)
+        self.assertAlmostEqual(result["quaternion"][0], 2 ** -0.5)
+        self.assertEqual(result["quaternion"][1:3], [0, 0])
         self.assertAlmostEqual(result["quaternion"][3], 2 ** -0.5)
 
     def test_rejects_invalid_measurements(self):
@@ -62,7 +64,7 @@ class ViconTests(unittest.TestCase):
         stream = poses(sdk, "vicon:801", "drone")
         pose = next(stream)
         self.assertEqual(pose["position"], [1, -2, 0.5])
-        self.assertEqual(pose["quaternion"], [0.5, -0.5, 0.5, 0.5])
+        self.assertEqual(pose["quaternion"], client.get_segment_global_quaternion.return_value)
         self.assertGreater(pose["timestamp"], 0)
         self.assertEqual(client.get_frame.call_count, 2)
         client.set_buffer_size.assert_called_once_with(1)
@@ -237,6 +239,33 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
                 return process, int(match[1])
         self.fail("server did not start")
 
+    async def test_cat_flushes_one_json_object_per_line(self):
+        samples = [POSE, {**POSE, "timestamp": POSE["timestamp"] + 1, "quaternion": [0.8, 0, 0, 0.6]}]
+
+        async def stream(websocket):
+            for sample in samples:
+                await websocket.send(json.dumps(sample, indent=2))
+            await websocket.wait_closed()
+
+        async with serve(stream, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            process = await self.start("cat", f"ws://127.0.0.1:{port}/pose")
+            for sample in samples:
+                line = await asyncio.wait_for(process.stdout.readline(), 3)
+                self.assertEqual(json.loads(line), sample)
+        stdout, stderr = await asyncio.wait_for(process.communicate(), 3)
+        self.assertEqual(process.returncode, 0, stderr.decode())
+        self.assertEqual(stdout, b"")
+
+    async def test_cat_reports_connection_errors_on_stderr(self):
+        _, port = await self.launch()
+        process = await self.start("cat", f"ws://127.0.0.1:{port}/unknown")
+        stdout, stderr = await asyncio.wait_for(process.communicate(), 3)
+        self.assertEqual(process.returncode, 1)
+        self.assertEqual(stdout, b"")
+        self.assertIn(b"404", stderr)
+        self.assertNotIn(b"Traceback", stderr)
+
     def fake_sdk(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -292,7 +321,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             async with connect(f"ws://127.0.0.1:{port}/pose", origin=ORIGIN, proxy=None) as client:
                 pose = json.loads(await asyncio.wait_for(client.recv(), 2))
                 self.assertEqual(pose["position"], [1, -2, 0.5])
-                self.assertEqual(pose["quaternion"], [0, 0, 0, 1])
+                self.assertEqual(pose["quaternion"], [1, 0, 0, 0])
         finally:
             # End the fake stream without a platform-specific signal.
             Path(env["PYTHONPATH"], "pyvicon_datastream.stop").touch()
@@ -360,6 +389,11 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(second["timestamp"], first["timestamp"])
             self.assertEqual(first["position"][2], 1)
             self.assertAlmostEqual(sum(q*q for q in first["quaternion"]), 1)
+            w, x, y, z = first["quaternion"]
+            self.assertEqual((x, y), (0, 0))
+            # The demo's yaw points along the radius of its 0.5 m circle.
+            self.assertAlmostEqual(first["position"][0], 0.5 * (w*w - z*z))
+            self.assertAlmostEqual(first["position"][1], w*z)
         if os.name == "posix":
             process.terminate()
             await asyncio.wait_for(process.wait(), 3)

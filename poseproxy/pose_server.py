@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stream poses from stdin, a demo, or Vicon to ws://127.0.0.1:8765/pose."""
+"""Serve poses from stdin, a demo, or Vicon, or print a running pose stream as JSONL."""
 
 import argparse
 import asyncio
@@ -13,8 +13,9 @@ import sys
 import threading
 import time
 
+from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, WebSocketException
 from vicon_poses import add_arguments as add_vicon_arguments
 
 
@@ -27,7 +28,7 @@ DEFAULT_ORIGINS = (
 
 
 def encode_pose(pose):
-    """Validate the common pose format and normalize its xyzw quaternion."""
+    """Validate the common pose format and normalize its wxyz quaternion."""
     def number(value):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError("pose values must be numbers")
@@ -182,9 +183,26 @@ async def demo(server, rate):
         await server.publish(encode_pose({
             "timestamp": time.time(),
             "position": [0.5 * math.cos(angle), 0.5 * math.sin(angle), 1.0],
-            "quaternion": [0.0, 0.0, math.sin(angle / 2), math.cos(angle / 2)],
+            "quaternion": [math.cos(angle / 2), 0.0, 0.0, math.sin(angle / 2)],
         }))
         await asyncio.sleep(1 / rate)
+
+
+async def cat(url):
+    async with connect(url, proxy=None) as websocket:
+        async for message in websocket:
+            if not isinstance(message, str):
+                raise ValueError("Expected a JSON text message from the pose stream")
+            pose = json.loads(message)
+            if not isinstance(pose, dict):
+                raise ValueError("Expected a JSON object from the pose stream")
+            line = json.dumps(pose, separators=(",", ":"), allow_nan=False)
+            try:
+                print(line, flush=True)
+            except BrokenPipeError:
+                # A reader such as head closed stdout. Avoid another flush at exit.
+                sys.stdout = None
+                return
 
 
 async def vicon(args, server=None):
@@ -248,6 +266,9 @@ async def run(args):
         loop.add_signal_handler(signal.SIGTERM, finished.set)
     except NotImplementedError:
         pass
+    if args.source == "cat":
+        await wait_for_source(cat(args.url), finished)
+        return
     if args.source == "vicon" and args.list_objects:
         await wait_for_source(vicon(args), finished)
         return
@@ -286,13 +307,16 @@ def main():
     parser.add_argument("--demo", action="store_true", help="Generate poses instead of reading stdin")
     parser.add_argument("--rate", type=float, default=100, help="Demo rate in Hz (default: 100)")
     sources = parser.add_subparsers(dest="source")
+    cat_parser = sources.add_parser("cat", help="Write a running pose stream to stdout as JSONL")
+    cat_parser.add_argument("url", nargs="?", default="ws://127.0.0.1:8765/pose",
+                            help="Pose WebSocket URL (default: %(default)s)")
     vicon_parser = sources.add_parser("vicon", help="Stream a Vicon body, or list available objects")
     add_vicon_arguments(vicon_parser)
     server_arguments(vicon_parser, subcommand=True)
     args = parser.parse_args()
     args.allow_origin.extend(getattr(args, "source_origins", []))
     if args.source is not None and args.demo:
-        parser.error("--demo cannot be combined with a mocap source")
+        parser.error("--demo cannot be combined with a subcommand")
     if not 0 <= args.port <= 65535:
         parser.error("port must be between 0 and 65535")
     if not math.isfinite(args.rate) or args.rate <= 0:
@@ -302,7 +326,7 @@ def main():
         asyncio.run(run(args))
     except KeyboardInterrupt:
         pass
-    except (OSError, RuntimeError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError, WebSocketException, asyncio.TimeoutError) as error:
         parser.exit(1, f"{error}\n")
 
 

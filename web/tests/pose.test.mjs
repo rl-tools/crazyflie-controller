@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DEFAULT_POSE_URL, PoseConnection, parsePose, poseEndpoints } from '../dist/pose.mjs';
 
-const sample = JSON.stringify({ timestamp: 1700000000.125, position: [1, -2, 0.3], quaternion: [0, 0, 0, 2] });
+const sample = JSON.stringify({ timestamp: 1700000000.125, position: [1, -2, 0.3], quaternion: [4, 0, 0, 3] });
 const deferred = () => {
   let resolve;
   const promise = new Promise(done => { resolve = done; });
@@ -43,8 +43,8 @@ test('derive HTTP health endpoints from ws and wss addresses', () => {
   }
 });
 
-test('pose validation preserves units and XYZW order and normalizes orientation', () => {
-  assert.deepEqual(parsePose(sample), { timestamp: 1700000000.125, position: [1, -2, 0.3], quaternion: [0, 0, 0, 1] });
+test('pose validation preserves units and WXYZ order and normalizes orientation', () => {
+  assert.deepEqual(parsePose(sample), { timestamp: 1700000000.125, position: [1, -2, 0.3], quaternion: [0.8, 0, 0, 0.6] });
   const valid = JSON.parse(sample);
   for (const invalid of [null, {}, { ...valid, timestamp: '1' }, { ...valid, position: [1, 2] },
     { ...valid, position: [1, null, 3] }, { ...valid, quaternion: [0, 0, 0, 0] },

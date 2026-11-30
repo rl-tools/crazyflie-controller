@@ -8,7 +8,7 @@ export function mountPosePanel(root, log) {
   const status = get('pose-status');
   const ageLabel = get('pose-age');
   const timestamp = get('pose-timestamp');
-  const fields = ['px', 'py', 'pz', 'qx', 'qy', 'qz', 'qw'].map(key => get(`pose-${key}`));
+  const fields = ['px', 'py', 'pz', 'qw', 'qx', 'qy', 'qz'].map(key => get(`pose-${key}`));
   const text = (element, value) => { if (element.textContent !== value) element.textContent = value; };
   let frame;
   let previousState = 'disconnected';

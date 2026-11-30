@@ -65,7 +65,7 @@ def poses(sdk, host, subject, segment=None):
             yield {
                 "timestamp": timestamp,
                 "position": [tx * 0.001, ty * 0.001, tz * 0.001],
-                "quaternion": [x, y, z, w],
+                "quaternion": [w, x, y, z],
             }
 
 
