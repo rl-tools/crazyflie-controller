@@ -4,6 +4,7 @@
 import argparse
 from contextlib import closing
 import json
+import math
 import sys
 import time
 
@@ -53,10 +54,17 @@ def poses(sdk, host, subject, segment=None):
             # The wrapper returns None for occluded or unavailable segment data.
             if position is None or rotation is None:
                 continue
-            w, x, y, z = map(float, rotation)
+            try:
+                tx, ty, tz = map(float, position)
+                w, x, y, z = map(float, rotation)
+                if not all(map(math.isfinite, (tx, ty, tz, w, x, y, z))):
+                    raise ValueError("pose values must be finite")
+            except (TypeError, ValueError, OverflowError) as error:
+                print(f"Skipping invalid pose: {error}", file=sys.stderr)
+                continue
             yield {
                 "timestamp": timestamp,
-                "position": [float(value) * 0.001 for value in position],
+                "position": [tx * 0.001, ty * 0.001, tz * 0.001],
                 "quaternion": [x, y, z, w],
             }
 

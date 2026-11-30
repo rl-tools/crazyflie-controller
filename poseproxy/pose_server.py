@@ -132,6 +132,14 @@ class PoseServer:
         )
 
 
+def parse_pose_line(line):
+    try:
+        return encode_pose(json.loads(line))
+    except (ValueError, OverflowError, RecursionError) as error:
+        LOG.warning("Skipping invalid pose: %s", error)
+        return None
+
+
 def read_stdin(fd, loop, server, finished):
     """A daemon reader keeps stdin blocking and SDK work out of the event loop."""
     try:
@@ -145,10 +153,8 @@ def read_stdin(fd, loop, server, finished):
                     continue
                 if not line.strip():
                     continue
-                try:
-                    message = encode_pose(json.loads(line))
-                except (ValueError, OverflowError, RecursionError) as error:
-                    LOG.warning("Skipping invalid pose: %s", error)
+                message = parse_pose_line(line)
+                if message is None:
                     continue
                 # At most one callback is outstanding, even for a fast producer.
                 publication = server.publish(message)
@@ -198,7 +204,9 @@ async def vicon(args, server=None):
     try:
         if server is not None:
             while line := await process.stdout.readline():
-                await server.publish(encode_pose(json.loads(line)))
+                message = parse_pose_line(line)
+                if message is not None:
+                    await server.publish(message)
         code = await process.wait()
         if code:
             raise RuntimeError(f"Vicon adapter exited with status {code}.")

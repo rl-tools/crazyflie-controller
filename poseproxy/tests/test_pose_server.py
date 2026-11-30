@@ -244,6 +244,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             import os
             import sys
             import time
+            from pathlib import Path
             from types import SimpleNamespace
             Result = SimpleNamespace(Success=0, NotConnected=1, NoFrame=2)
             StreamMode = SimpleNamespace(ServerPush=0)
@@ -251,12 +252,15 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             class PyViconDatastream:
                 def connect(self, host):
                     self.host = host
+                    self.invalid_rotations = iter(([float("nan"), 0, 0, 0], [0, 0, 0, 0]))
                     return Result.Success
                 def enable_segment_data(self): return Result.Success
                 def set_buffer_size(self, size): pass
                 def set_stream_mode(self, mode): return Result.Success
                 def set_axis_mapping(self, *axes): return Result.Success
                 def get_frame(self):
+                    if Path(__file__).with_suffix(".stop").exists():
+                        raise SystemExit(0)
                     if self.host == "blocked":
                         print(f"SDK waiting for frame {os.getpid()}", file=sys.stderr, flush=True)
                         time.sleep(60)
@@ -269,34 +273,40 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
                     assert subject == "test-drone" and segment == "body"
                     return [1000, -2000, 500]
                 def get_segment_global_quaternion(self, subject, segment):
-                    return [1, 0, 0, 0]
+                    return next(self.invalid_rotations, [1, 0, 0, 0])
                 def disconnect(self): pass
         '''))
         return {**os.environ, "PYTHONPATH": directory.name}
 
-    async def test_vicon_subcommand_streams_without_a_shell_pipeline(self):
+    async def test_vicon_subcommand_streams_valid_pose_after_invalid_frames(self):
+        env = self.fake_sdk()
         process, port = await self.launch(
             "--allow-origin", "http://before.test", "vicon", "--host", "stream",
             "--subject", "test-drone", "--segment", "body", "--bind", "127.0.0.1",
-            "--allow-origin", "http://after.test", env=self.fake_sdk(),
+            "--allow-origin", "http://after.test", env=env,
         )
-        for origin in ("http://before.test", "http://after.test"):
-            headers, _ = await http_get(port, origin=origin)
-            self.assertIn("200 OK", headers)
-        async with connect(f"ws://127.0.0.1:{port}/pose", origin=ORIGIN, proxy=None) as client:
-            pose = json.loads(await asyncio.wait_for(client.recv(), 2))
-            self.assertEqual(pose["position"], [1, -2, 0.5])
-            self.assertEqual(pose["quaternion"], [0, 0, 0, 1])
-        process.terminate()
-        stdout, stderr = await asyncio.wait_for(process.communicate(), 4)
+        try:
+            for origin in ("http://before.test", "http://after.test"):
+                headers, _ = await http_get(port, origin=origin)
+                self.assertIn("200 OK", headers)
+            async with connect(f"ws://127.0.0.1:{port}/pose", origin=ORIGIN, proxy=None) as client:
+                pose = json.loads(await asyncio.wait_for(client.recv(), 2))
+                self.assertEqual(pose["position"], [1, -2, 0.5])
+                self.assertEqual(pose["quaternion"], [0, 0, 0, 1])
+        finally:
+            # End the fake stream without a platform-specific signal.
+            Path(env["PYTHONPATH"], "pyvicon_datastream.stop").touch()
+            stdout, stderr = await asyncio.wait_for(process.communicate(), 4)
         self.assertEqual(process.returncode, 0, stderr.decode())
         self.assertEqual(stdout, b"")
+        self.assertIn(b"Skipping invalid pose: pose values must be finite", stderr)
+        self.assertIn(b"Skipping invalid pose: quaternion must have a finite, nonzero norm", stderr)
 
     async def test_vicon_list_exits_without_starting_a_websocket_server(self):
         process = await self.start("vicon", "--host", "stream", "--list", env=self.fake_sdk())
         stdout, stderr = await asyncio.wait_for(process.communicate(), 3)
         self.assertEqual(process.returncode, 0, stderr.decode())
-        self.assertEqual(stdout, b"crazyflie\nwand\n")
+        self.assertEqual(stdout.splitlines(), [b"crazyflie", b"wand"])
         self.assertNotIn(b"Pose stream", stderr)
 
     async def test_vicon_failure_stops_the_server_with_nonzero_status(self):
@@ -306,9 +316,9 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b"Vicon get frame failed", stderr)
         self.assertIn(b"Vicon adapter exited with status 1", stderr)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX signal delivery")
     async def test_blocked_vicon_does_not_block_health_or_leave_a_child_on_shutdown(self):
-        signals = [signal.SIGTERM] if sys.platform == "win32" else [signal.SIGTERM, signal.SIGINT]
-        for shutdown in signals:
+        for shutdown in (signal.SIGTERM, signal.SIGINT):
             process, port = await self.launch("vicon", "--host", "blocked", env=self.fake_sdk())
             while line := await asyncio.wait_for(process.stderr.readline(), 3):
                 if b"SDK waiting for frame" in line:
@@ -350,10 +360,12 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(second["timestamp"], first["timestamp"])
             self.assertEqual(first["position"][2], 1)
             self.assertAlmostEqual(sum(q*q for q in first["quaternion"]), 1)
-        process.terminate()
-        await asyncio.wait_for(process.wait(), 3)
-        self.assertEqual(process.returncode, 0)
+        if os.name == "posix":
+            process.terminate()
+            await asyncio.wait_for(process.wait(), 3)
+            self.assertEqual(process.returncode, 0)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX SIGTERM")
     async def test_shutdown_while_waiting_for_stdin(self):
         process, _ = await self.launch()
         process.terminate()
