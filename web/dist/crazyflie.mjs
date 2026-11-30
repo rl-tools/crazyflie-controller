@@ -109,12 +109,13 @@ export class DownlinkDecoder {
 }
 
 export class CrazyflieBluetooth {
-  constructor({ bluetooth = globalThis.navigator?.bluetooth, onState = () => {}, onProgress = () => {}, onError = () => {}, onConsole = null } = {}) {
+  constructor({ bluetooth = globalThis.navigator?.bluetooth, onState = () => {}, onProgress = () => {}, onError = () => {}, onConsole = null, onPacket = null } = {}) {
     this.bluetooth = bluetooth;
     this.onState = onState;
     this.onProgress = onProgress;
     this.onError = onError;
     this.onConsole = onConsole;
+    this.onPacket = onPacket;
     this.lastSend = -Infinity;
     this.generation = 0;
     this.queue = Promise.resolve();
@@ -149,6 +150,8 @@ export class CrazyflieBluetooth {
         const packet = this.decoder.push(bytes);
         this.consoleReceiver?.push(bytes, this.decoder.mode);
         if (packet && this.waiter?.matches(packet)) this.waiter.resolve(packet);
+        else if (!packet && this.waiter?.rejectsFrame?.(bytes)) this.waiter.reject(new Error('Reply exceeds the legacy Bluetooth packet limit.'));
+        if (packet) this.onPacket?.(packet);
       };
       this.down.addEventListener('characteristicvaluechanged', this.notification);
       await this.down.startNotifications();
@@ -161,7 +164,7 @@ export class CrazyflieBluetooth {
       if (generation !== this.generation) throw new Error('Connection cancelled.');
       this.ready = true;
       this.onState(true);
-      if (this.onConsole) this.pollConsole(generation);
+      if (this.onConsole || this.onPacket) this.pollDownlink(generation);
       return { name: device.name, framing: this.decoder.mode };
     } catch (error) {
       this.disconnect();
@@ -186,7 +189,7 @@ export class CrazyflieBluetooth {
     this.onState(false);
   }
 
-  pollConsole(generation) {
+  pollDownlink(generation) {
     // Foreground requests and controller traffic already drain the downlink.
     // Keep at most one idle poll in flight, and recheck eligibility in the queue.
     this.consoleTimer = setTimeout(async () => {
@@ -197,7 +200,7 @@ export class CrazyflieBluetooth {
       } catch (error) {
         if (active()) { this.disconnect(); this.onError(error); }
       }
-      if (active()) this.pollConsole(generation);
+      if (active()) this.pollDownlink(generation);
     }, 100);
   }
 
@@ -219,8 +222,10 @@ export class CrazyflieBluetooth {
     return job;
   }
 
-  async request(packet, matches, timeout = 3000, timeoutMessage = 'No firmware acknowledgement. The write may have been applied; reconnect before retrying.') {
-    if (this.waiter) throw new Error('Another parameter request is in progress.');
+  async request(packet, matches, timeout = 3000, timeoutMessage = 'No firmware acknowledgement. The write may have been applied; reconnect before retrying.',
+    { disconnectOnError = true, signal = null, allowed = () => true, pollAllowed = allowed, rejectsFrame = null } = {}) {
+    if (signal?.aborted) throw new DOMException('Request cancelled.', 'AbortError');
+    if (this.waiter) throw new Error('Another request is in progress.');
     let timer;
     let pollTimer;
     let pending = true;
@@ -228,22 +233,26 @@ export class CrazyflieBluetooth {
     const reply = new Promise((resolve, reject) => {
       waiter = {
         matches,
+        rejectsFrame,
         resolve: value => { pending = false; resolve(value); },
         reject: error => { pending = false; reject(error); },
       };
       this.waiter = waiter;
       timer = setTimeout(() => waiter.reject(new Error(timeoutMessage)), timeout);
     });
+    const abort = () => waiter.reject(new DOMException('Request cancelled.', 'AbortError'));
+    signal?.addEventListener('abort', abort, { once: true });
     // STM32 radiolink releases one queued reply per incoming packet, even over
     // BLE. Null CRTP packets drain that queue without repeating a parameter write.
     const poll = async () => {
       try {
-        await this.send(Uint8Array.of(0xff), () => pending);
+        await this.send(Uint8Array.of(0xff), () => pending && pollAllowed());
         if (pending) pollTimer = setTimeout(poll, 50);
       } catch (error) { waiter.reject(error); }
     };
     // Attach rejection handling immediately; a disconnect may precede GATT completion.
-    const write = this.send(packet).then(sent => {
+    const write = this.send(packet, () => pending && allowed()).then(sent => {
+      if (!sent && pending) abort();
       if (pending) pollTimer = setTimeout(poll, 50);
       return sent;
     }).catch(error => { waiter.reject(error); throw error; });
@@ -251,13 +260,15 @@ export class CrazyflieBluetooth {
       const [, response] = await Promise.all([write, reply]);
       return response;
     } catch (error) {
-      // Closing prevents a late acknowledgement from confirming a later request.
-      this.disconnect();
+      // Device writes close the link so a late acknowledgement cannot confirm a
+      // later write. Optional telemetry reads can fail without closing the link.
+      if (disconnectOnError) this.disconnect();
       throw error;
     } finally {
       pending = false;
       clearTimeout(timer);
       clearTimeout(pollTimer);
+      signal?.removeEventListener('abort', abort);
       if (this.waiter === waiter) this.waiter = null;
     }
   }

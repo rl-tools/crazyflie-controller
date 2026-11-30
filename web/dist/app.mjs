@@ -1,7 +1,9 @@
-import { CrazyflieBluetooth, PolicyStream, LEARNED_PACKET, parseConfiguration } from './crazyflie.mjs';
+import { CrazyflieBluetooth, PolicyStream, LEARNED_PACKET, parseConfiguration } from './crazyflie.mjs?v=20261130-1';
 import { Journal } from './journal.mjs';
 import { ConsoleBuffer } from './firmware-console.mjs';
 import { mountPosePanel } from './pose-panel.mjs';
+import { BatteryTelemetry } from './battery-telemetry.mjs?v=20261130-1';
+import { mountBatteryPanel } from './battery-panel.mjs?v=20261130-1';
 
 const $ = id => document.getElementById(id);
 const ui = Object.fromEntries(['connect', 'connection', 'link-state', 'link-detail', 'configuration', 'apply', 'validate', 'write-status', 'draft-state', 'line-count', 'hold', 'once', 'stop', 'policy-status', 'packet-count', 'command-state', 'activity', 'event-time', 'event-level', 'event-position', 'history-mode', 'event-older', 'event-newer', 'event-latest', 'operator-hint', 'reference', 'reference-open', 'reference-close'].map(id => [id, $(id)]));
@@ -18,6 +20,7 @@ const draftKey = 'crazyflie.configuration';
 let busy = false;
 let writing = false;
 let connecting = false;
+let disconnecting = false;
 let actionEpoch = 0;
 let activePointer = null;
 let activeKey = null;
@@ -103,6 +106,7 @@ function selectWorkspace(showConsole) {
 }
 
 const client = new CrazyflieBluetooth({
+  onPacket(packet) { battery.receive(packet); },
   onConsole(chunk) {
     if (chunk.includes('⟦')) consoleDamaged = true;
     firmwareConsole.append(chunk);
@@ -112,6 +116,7 @@ const client = new CrazyflieBluetooth({
   onProgress(message) { text(ui.connection, message); },
   onState(connected) {
     if (!connected) {
+      battery.disconnect();
       stop();
       text(ui.connection, 'Disconnected');
       if (connectedBefore) {
@@ -127,6 +132,11 @@ const client = new CrazyflieBluetooth({
   },
 });
 
+let batteryStorage = null;
+try { batteryStorage = localStorage; } catch { /* Battery telemetry also works without caching. */ }
+const battery = new BatteryTelemetry(client, { storage: batteryStorage, onChange() { renderBattery(); } });
+const renderBattery = mountBatteryPanel($('battery'), battery.model);
+
 const stream = new PolicyStream((packet, allowed) => client.send(packet, allowed), {
   onChange(active, count) {
     ui.hold.setAttribute('aria-pressed', String(active));
@@ -138,15 +148,17 @@ const stream = new PolicyStream((packet, allowed) => client.send(packet, allowed
 });
 
 function update() {
-  ui.connect.disabled = connecting || !supported || (busy && !client.ready);
-  text(ui.connect, connecting ? 'Connecting…' : client.ready ? 'Disconnect' : 'Connect');
+  battery.setPaused(busy || stream.active || connecting);
+  const occupied = busy || disconnecting;
+  ui.connect.disabled = connecting || disconnecting || !supported || (busy && !client.ready);
+  text(ui.connect, disconnecting ? 'Disconnecting…' : connecting ? 'Connecting…' : client.ready ? 'Disconnect' : 'Connect');
   ui['link-state'].dataset.state = connecting ? 'connecting' : client.ready ? 'connected' : connectionFailed ? 'error' : 'disconnected';
   text(ui['link-detail'], connecting ? 'READ-ONLY HANDSHAKE' : client.ready ? 'LINK ESTABLISHED' : 'No active link');
-  ui.apply.disabled = !client.ready || busy || stream.active;
-  ui.validate.disabled = busy || stream.active;
-  ui.configuration.disabled = busy || stream.active;
-  ui.hold.disabled = !client.ready || busy;
-  ui.once.disabled = !client.ready || busy || stream.active;
+  ui.apply.disabled = !client.ready || occupied || stream.active;
+  ui.validate.disabled = occupied || stream.active;
+  ui.configuration.disabled = occupied || stream.active;
+  ui.hold.disabled = !client.ready || occupied;
+  ui.once.disabled = !client.ready || occupied || stream.active;
   ui.stop.disabled = !stream.active && (!busy || writing);
   text(ui['command-state'], stream.active ? 'SENDING' : busy ? 'BUSY' : client.ready ? 'READY' : 'OFFLINE');
   text(ui['operator-hint'], lastIssue ? 'Error recorded · use Latest in the event journal.' : stream.active ? 'Release or press Esc to stop sending.' : busy ? 'Operation in progress.' : client.ready ? 'Connected · commands use the device’s current parameters.' : 'Connect to enable device commands.');
@@ -160,11 +172,19 @@ function stop() {
 }
 
 ui.connect.addEventListener('click', async () => {
+  if (disconnecting) return;
   if (client.ready) {
     stop();
+    disconnecting = true;
     intentionalDisconnect = true;
-    client.disconnect();
-    intentionalDisconnect = false;
+    update();
+    try { if (!busy) await battery.stop(); }
+    finally {
+      client.disconnect();
+      disconnecting = false;
+      intentionalDisconnect = false;
+      update();
+    }
     log('Disconnected.');
     return;
   }
@@ -182,6 +202,7 @@ ui.connect.addEventListener('click', async () => {
     text(ui['write-status'], 'Not sent on this connection');
     inspectDraft();
     log(`Connected to ${result.name}. No parameters changed.${result.framing === 'legacy' ? ' Legacy nRF: long parameter acknowledgements are unsupported.' : ''}`, 'OK');
+    void battery.start();
   } catch (error) {
     connectionFailed = true;
     report(error);
@@ -202,7 +223,7 @@ ui.validate.addEventListener('click', () => {
 });
 
 ui.apply.addEventListener('click', async () => {
-  if (!client.ready || busy || stream.active) return;
+  if (!client.ready || busy || disconnecting || stream.active) return;
   let confirmed = 0;
   try {
     const commands = parseConfiguration(ui.configuration.value);
@@ -214,6 +235,7 @@ ui.apply.addEventListener('click', async () => {
     draftState = 'WRITING';
     inspectDraft();
     update();
+    await battery.waitForIdle();
     for (const command of commands) {
       if (client.generation !== generation) throw new Error('Connection changed; remaining writes cancelled.');
       text(ui['write-status'], `${confirmed + 1}/${commands.length} · ${command.name}`);
@@ -237,7 +259,7 @@ ui.apply.addEventListener('click', async () => {
 ui.configuration.addEventListener('input', edited);
 
 ui.once.addEventListener('click', async () => {
-  if (!client.ready || busy || stream.active || document.hidden) return;
+  if (!client.ready || busy || disconnecting || stream.active || document.hidden) return;
   const epoch = actionEpoch;
   const started = performance.now();
   busy = true;
