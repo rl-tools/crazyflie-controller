@@ -4,16 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "poseproxy"
-version = "0.0.3"
+version = "0.0.4"
 description = "Simple Pose Forwarder For Motion Capturing Systems"
 readme = "README.md"
 authors = [{name = "Jonas Eschmann", email = "jonas.eschmann@gmail.com"}]
 license = {text = "MIT"}
 requires-python = ">=3.10"
-dependencies = ["websockets>=15.0.1,<16"]
-
-[project.optional-dependencies]
-vicon = ["pyvicon-datastream==0.2.4"]
+dependencies = ["websockets>=15.0.1,<16", "pyvicon-datastream>=0.2.4"]
 
 [tool.hatch.build.targets.wheel]
 only-include = ["pose_server.py", "vicon_poses.py"]
