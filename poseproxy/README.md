@@ -2,25 +2,23 @@
 
 Streams one rigid body from any mocap system to a browser. Requires Python 3.10+.
 
-Install from PyPI:
+Run with uv (no manual installation):
 
 ```sh
-python3 -m venv .venv
-. .venv/bin/activate
-pip install poseproxy
-poseproxy --demo
+uvx poseproxy --demo
 ```
 
-For Vicon:
+For Vicon, the subcommand starts both the adapter and WebSocket server:
 
 ```sh
-pip install 'poseproxy[vicon]'
-poseproxy.vicon --host 192.154.4.124 --list  # List current object names
-poseproxy.vicon --host 192.154.4.124 --subject crazyflie | poseproxy
+uvx --from 'poseproxy[vicon]' poseproxy vicon --host 192.154.4.124 --subject crazyflie
+uvx --from 'poseproxy[vicon]' poseproxy vicon --host 192.154.4.124 --list
 ```
 
-Vicon uses the root segment; override with `--segment NAME`. Server defaults:
-`127.0.0.1:8765`; change with `--host`/`--port`. Stop with Ctrl-C.
+Alternatively, `pip install 'poseproxy[vicon]'`, then run `poseproxy vicon ...`.
+`--host` selects Vicon; `--segment NAME` overrides the body's root segment.
+The WebSocket server defaults to `127.0.0.1:8765`; change with `--bind`/`--port`.
+`--list` prints object names and exits. Stop streaming with Ctrl-C.
 
 ## Pose API
 

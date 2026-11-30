@@ -61,18 +61,23 @@ def poses(sdk, host, subject, segment=None):
             }
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def add_arguments(parser):
     parser.add_argument("--host", required=True, help="Vicon host[:port] (default port: 801)")
     parser.add_argument("--subject", default="crazyflie")
     parser.add_argument("--segment", help="Default: subject's root segment")
     parser.add_argument("--list", action="store_true", dest="list_objects",
                         help="List current object (subject) names and exit")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_arguments(parser)
     args = parser.parse_args()
     try:
         import pyvicon_datastream as sdk
     except ImportError:
-        parser.exit(1, "Install the Vicon adapter: pip install 'poseproxy[vicon]'\n")
+        parser.exit(1, "Vicon requires poseproxy[vicon]. Install that extra with pip, "
+                       "or use uvx --from 'poseproxy[vicon]' poseproxy vicon ...\n")
     stream = None
     try:
         if args.list_objects:

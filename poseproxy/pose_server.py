@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Forward newline-delimited JSON poses from stdin to ws://127.0.0.1:8765/pose."""
+"""Stream poses from stdin, a demo, or Vicon to ws://127.0.0.1:8765/pose."""
 
 import argparse
 import asyncio
@@ -7,6 +7,7 @@ import concurrent.futures
 import json
 import logging
 import math
+from pathlib import Path
 import signal
 import sys
 import threading
@@ -14,6 +15,7 @@ import time
 
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
+from vicon_poses import add_arguments as add_vicon_arguments
 
 
 LOG = logging.getLogger("pose_server")
@@ -179,6 +181,57 @@ async def demo(server, rate):
         await asyncio.sleep(1 / rate)
 
 
+async def vicon(args, server=None):
+    # The native SDK can hold the GIL while waiting for frames. Keep it in a
+    # separate process so HTTP/WebSocket requests and shutdown stay responsive.
+    command = [sys.executable, "-u", str(Path(__file__).with_name("vicon_poses.py")),
+               "--host", args.host, "--subject", args.subject]
+    if args.segment is not None:
+        command.extend(["--segment", args.segment])
+    if args.list_objects:
+        command.append("--list")
+    process = await asyncio.create_subprocess_exec(
+        *command, stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE if server is not None else None,
+        limit=4097,
+    )
+    try:
+        if server is not None:
+            while line := await process.stdout.readline():
+                await server.publish(encode_pose(json.loads(line)))
+        code = await process.wait()
+        if code:
+            raise RuntimeError(f"Vicon adapter exited with status {code}.")
+    finally:
+        if process.returncode is None:
+            try:
+                process.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(process.wait(), 2)
+            except asyncio.TimeoutError:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                await process.wait()
+
+
+async def wait_for_source(source, finished):
+    tasks = [asyncio.create_task(finished.wait())]
+    if source is not None:
+        tasks.append(asyncio.create_task(source))
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def run(args):
     loop = asyncio.get_running_loop()
     finished = asyncio.Event()
@@ -187,35 +240,51 @@ async def run(args):
         loop.add_signal_handler(signal.SIGTERM, finished.set)
     except NotImplementedError:
         pass
+    if args.source == "vicon" and args.list_objects:
+        await wait_for_source(vicon(args), finished)
+        return
     server = PoseServer((*DEFAULT_ORIGINS, *args.allow_origin))
-    async with server.listen(args.host, args.port) as listener:
+    async with server.listen(args.bind, args.port) as listener:
         port = listener.sockets[0].getsockname()[1]
-        LOG.info("Pose stream: ws://%s:%s/pose", args.host, port)
-        if args.demo:
-            producer = asyncio.create_task(demo(server, args.rate))
+        LOG.info("Pose stream: ws://%s:%s/pose", args.bind, port)
+        if args.source == "vicon":
+            producer = vicon(args, server)
+        elif args.demo:
+            producer = demo(server, args.rate)
         else:
             producer = None
             threading.Thread(
                 target=read_stdin,
                 args=(sys.stdin.fileno(), loop, server, finished), daemon=True,
             ).start()
-        try:
-            await finished.wait()
-        finally:
-            if producer is not None:
-                producer.cancel()
-                await asyncio.gather(producer, return_exceptions=True)
+        await wait_for_source(producer, finished)
+
+
+def server_arguments(parser, *, subcommand=False):
+    # Suppressed defaults let server options work before or after the verb.
+    bind_flags = ["--bind"] if subcommand else ["--bind", "--host"]
+    parser.add_argument(*bind_flags, default=argparse.SUPPRESS if subcommand else "127.0.0.1",
+                        help="WebSocket bind address (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=argparse.SUPPRESS if subcommand else 8765,
+                        help="WebSocket port (default: 8765)")
+    parser.add_argument("--allow-origin", action="append",
+                        dest="source_origins" if subcommand else "allow_origin", default=[],
+                        metavar="URL", help="Additional browser origin (repeatable)")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", default="127.0.0.1", help="Bind address")
-    parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--allow-origin", action="append", default=[],
-                        help="Additional browser origin (repeatable)")
+    server_arguments(parser)
     parser.add_argument("--demo", action="store_true", help="Generate poses instead of reading stdin")
     parser.add_argument("--rate", type=float, default=100, help="Demo rate in Hz (default: 100)")
+    sources = parser.add_subparsers(dest="source")
+    vicon_parser = sources.add_parser("vicon", help="Stream a Vicon body, or list available objects")
+    add_vicon_arguments(vicon_parser)
+    server_arguments(vicon_parser, subcommand=True)
     args = parser.parse_args()
+    args.allow_origin.extend(getattr(args, "source_origins", []))
+    if args.source is not None and args.demo:
+        parser.error("--demo cannot be combined with a mocap source")
     if not 0 <= args.port <= 65535:
         parser.error("port must be between 0 and 65535")
     if not math.isfinite(args.rate) or args.rate <= 0:
@@ -225,6 +294,8 @@ def main():
         asyncio.run(run(args))
     except KeyboardInterrupt:
         pass
+    except (OSError, RuntimeError, ValueError) as error:
+        parser.exit(1, f"{error}\n")
 
 
 if __name__ == "__main__":

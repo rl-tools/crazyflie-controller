@@ -2,10 +2,13 @@ import asyncio
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import re
 import signal
 import sys
+import tempfile
+import textwrap
 import unittest
 from unittest.mock import Mock, patch
 
@@ -79,7 +82,7 @@ class ViconTests(unittest.TestCase):
     def run_list_command(self, sdk):
         stdout, stderr = StringIO(), StringIO()
         with patch.dict(sys.modules, {"pyvicon_datastream": sdk}), \
-                patch.object(sys, "argv", ["poseproxy.vicon", "--host", "vicon", "--list"]), \
+                patch.object(sys, "argv", ["vicon_poses.py", "--host", "vicon", "--list"]), \
                 redirect_stdout(stdout), redirect_stderr(stderr):
             vicon_main()
         return stdout.getvalue(), stderr.getvalue()
@@ -214,21 +217,118 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CommandTests(unittest.IsolatedAsyncioTestCase):
-    async def launch(self, *args):
+    async def start(self, *args, env=None):
         process = await asyncio.create_subprocess_exec(
-            sys.executable, "-B", str(POSE_DIR / "pose_server.py"), "--port", "0", *args,
+            sys.executable, "-B", str(POSE_DIR / "pose_server.py"), *args,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE, env=env,
         )
         async def cleanup():
             if process.returncode is None:
                 process.terminate()
             await asyncio.wait_for(process.communicate(), 5)
         self.addAsyncCleanup(cleanup)
+        return process
+
+    async def launch(self, *args, env=None):
+        process = await self.start("--port", "0", *args, env=env)
         while line := await asyncio.wait_for(process.stderr.readline(), 5):
             if match := re.search(rb"Pose stream: ws://127.0.0.1:(\d+)/pose", line):
                 return process, int(match[1])
         self.fail("server did not start")
+
+    def fake_sdk(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        Path(directory.name, "pyvicon_datastream.py").write_text(textwrap.dedent('''
+            import os
+            import sys
+            import time
+            from types import SimpleNamespace
+            Result = SimpleNamespace(Success=0, NotConnected=1, NoFrame=2)
+            StreamMode = SimpleNamespace(ServerPush=0)
+            Direction = SimpleNamespace(Forward=0, Left=1, Up=2)
+            class PyViconDatastream:
+                def connect(self, host):
+                    self.host = host
+                    return Result.Success
+                def enable_segment_data(self): return Result.Success
+                def set_buffer_size(self, size): pass
+                def set_stream_mode(self, mode): return Result.Success
+                def set_axis_mapping(self, *axes): return Result.Success
+                def get_frame(self):
+                    if self.host == "blocked":
+                        print(f"SDK waiting for frame {os.getpid()}", file=sys.stderr, flush=True)
+                        time.sleep(60)
+                    time.sleep(0.02)
+                    return Result.NotConnected if self.host == "fail" else Result.Success
+                def get_subject_count(self): return 2
+                def get_subject_name(self, index): return ["crazyflie", "wand"][index]
+                def get_subject_root_segment_name(self, subject): return "body"
+                def get_segment_global_translation(self, subject, segment):
+                    assert subject == "test-drone" and segment == "body"
+                    return [1000, -2000, 500]
+                def get_segment_global_quaternion(self, subject, segment):
+                    return [1, 0, 0, 0]
+                def disconnect(self): pass
+        '''))
+        return {**os.environ, "PYTHONPATH": directory.name}
+
+    async def test_vicon_subcommand_streams_without_a_shell_pipeline(self):
+        process, port = await self.launch(
+            "--allow-origin", "http://before.test", "vicon", "--host", "stream",
+            "--subject", "test-drone", "--segment", "body", "--bind", "127.0.0.1",
+            "--allow-origin", "http://after.test", env=self.fake_sdk(),
+        )
+        for origin in ("http://before.test", "http://after.test"):
+            headers, _ = await http_get(port, origin=origin)
+            self.assertIn("200 OK", headers)
+        async with connect(f"ws://127.0.0.1:{port}/pose", origin=ORIGIN, proxy=None) as client:
+            pose = json.loads(await asyncio.wait_for(client.recv(), 2))
+            self.assertEqual(pose["position"], [1, -2, 0.5])
+            self.assertEqual(pose["quaternion"], [0, 0, 0, 1])
+        process.terminate()
+        stdout, stderr = await asyncio.wait_for(process.communicate(), 4)
+        self.assertEqual(process.returncode, 0, stderr.decode())
+        self.assertEqual(stdout, b"")
+
+    async def test_vicon_list_exits_without_starting_a_websocket_server(self):
+        process = await self.start("vicon", "--host", "stream", "--list", env=self.fake_sdk())
+        stdout, stderr = await asyncio.wait_for(process.communicate(), 3)
+        self.assertEqual(process.returncode, 0, stderr.decode())
+        self.assertEqual(stdout, b"crazyflie\nwand\n")
+        self.assertNotIn(b"Pose stream", stderr)
+
+    async def test_vicon_failure_stops_the_server_with_nonzero_status(self):
+        process, _ = await self.launch("vicon", "--host", "fail", env=self.fake_sdk())
+        _, stderr = await asyncio.wait_for(process.communicate(), 3)
+        self.assertEqual(process.returncode, 1)
+        self.assertIn(b"Vicon get frame failed", stderr)
+        self.assertIn(b"Vicon adapter exited with status 1", stderr)
+
+    async def test_blocked_vicon_does_not_block_health_or_leave_a_child_on_shutdown(self):
+        signals = [signal.SIGTERM] if sys.platform == "win32" else [signal.SIGTERM, signal.SIGINT]
+        for shutdown in signals:
+            process, port = await self.launch("vicon", "--host", "blocked", env=self.fake_sdk())
+            while line := await asyncio.wait_for(process.stderr.readline(), 3):
+                if b"SDK waiting for frame" in line:
+                    self.assertNotEqual(int(line.split()[-1]), process.pid)
+                    break
+            else:
+                self.fail("SDK did not start")
+            headers, _ = await asyncio.wait_for(http_get(port), 1)
+            self.assertIn("200 OK", headers)
+            process.send_signal(shutdown)
+            # The SDK inherits stderr: communicate cannot finish if it is orphaned.
+            _, stderr = await asyncio.wait_for(process.communicate(), 4)
+            self.assertEqual(process.returncode, 0, stderr.decode())
+
+    async def test_vicon_rejects_missing_host_and_conflicting_demo_before_starting(self):
+        for args in [("vicon",), ("--demo", "vicon", "--host", "unused")]:
+            process = await self.start(*args)
+            _, stderr = await asyncio.wait_for(process.communicate(), 3)
+            self.assertEqual(process.returncode, 2)
+            self.assertNotIn(b"Pose stream", stderr)
 
     async def test_stdin_validation_streaming_and_eof(self):
         process, port = await self.launch()

@@ -20,4 +20,3 @@ only-include = ["pose_server.py", "vicon_poses.py"]
 
 [project.scripts]
 poseproxy = "pose_server:main"
-"poseproxy.vicon" = "vicon_poses:main"
