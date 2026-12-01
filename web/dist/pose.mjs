@@ -12,8 +12,7 @@ export function poseEndpoints(address) {
   return { socket: socket.href, health: health.href };
 }
 
-export function parsePose(message) {
-  const pose = JSON.parse(message);
+function parsePose(pose) {
   const vector = (value, length) => Array.isArray(value) && value.length === length && value.every(Number.isFinite);
   if (!pose || !Number.isFinite(pose.timestamp) || !vector(pose.position, 3) || !vector(pose.quaternion, 4)) {
     throw new Error('Expected a timestamp, position [x,y,z], and quaternion [w,x,y,z].');
@@ -23,6 +22,14 @@ export function parsePose(message) {
   return { timestamp: pose.timestamp, position: pose.position, quaternion: pose.quaternion.map(value => value / norm) };
 }
 
+export function parsePoses(message) {
+  const poses = JSON.parse(message);
+  if (!poses || typeof poses !== 'object' || Array.isArray(poses)) throw new Error('Expected an object of subject poses.');
+  const entries = Object.entries(poses);
+  if (!entries.length || entries.some(([subject]) => !subject)) throw new Error('Expected non-empty subject names.');
+  return new Map(entries.map(([subject, pose]) => [subject, parsePose(pose)]));
+}
+
 export class PoseConnection {
   constructor({ onChange = () => {}, fetch = globalThis.fetch.bind(globalThis),
     createSocket = url => new WebSocket(url), now = () => performance.now(),
@@ -30,6 +37,7 @@ export class PoseConnection {
     Object.assign(this, { onChange, fetch, createSocket, now, timeoutMs, staleMs });
     this.state = 'disconnected';
     this.message = '';
+    this.subject = null;
     this.pose = null;
     this.receivedAt = null;
     this.generation = 0;
@@ -40,7 +48,7 @@ export class PoseConnection {
   get snapshot() {
     const age = this.receivedAt === null ? null : Math.max(0, this.now() - this.receivedAt);
     return { state: this.state === 'live' && age >= this.staleMs ? 'stale' : this.state,
-      message: this.message, pose: this.pose, age };
+      message: this.message, subject: this.subject, pose: this.pose, age };
   }
 
   reset() {
@@ -50,6 +58,7 @@ export class PoseConnection {
     this.controller = null;
     this.socket?.close();
     this.socket = null;
+    this.subject = null;
     this.pose = null;
     this.receivedAt = null;
   }
@@ -100,13 +109,18 @@ export class PoseConnection {
       };
       socket.onmessage = event => {
         if (!current()) return;
+        let poses;
         try {
           if (typeof event.data !== 'string') throw new Error('Expected a JSON text message.');
-          this.pose = parsePose(event.data);
+          poses = parsePoses(event.data);
         } catch {
-          this.fail('The server sent an invalid pose. Expected a timestamp, position, and quaternion.');
+          this.fail('The server sent an invalid pose message. Expected subject names mapped to a timestamp, position, and quaternion.');
           return;
         }
+        // Follow the first subject seen; frames without it leave the pose to go stale.
+        this.subject ??= poses.keys().next().value;
+        if (!poses.has(this.subject)) return;
+        this.pose = poses.get(this.subject);
         this.receivedAt = this.now();
         this.state = 'live';
         this.onChange();

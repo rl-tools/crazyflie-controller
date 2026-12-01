@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_POSE_URL, PoseConnection, parsePose, poseEndpoints } from '../dist/pose.mjs';
+import { DEFAULT_POSE_URL, PoseConnection, parsePoses, poseEndpoints } from '../dist/pose.mjs';
 
-const sample = JSON.stringify({ timestamp: 1700000000.125, position: [1, -2, 0.3], quaternion: [4, 0, 0, 3] });
+const pose = { timestamp: 1700000000.125, position: [1, -2, 0.3], quaternion: [4, 0, 0, 3] };
+const normalized = { ...pose, quaternion: [0.8, 0, 0, 0.6] };
+const sample = JSON.stringify({ cf: pose });
 const deferred = () => {
   let resolve;
   const promise = new Promise(done => { resolve = done; });
@@ -43,16 +45,38 @@ test('derive HTTP health endpoints from ws and wss addresses', () => {
   }
 });
 
-test('pose validation preserves units and WXYZ order and normalizes orientation', () => {
-  assert.deepEqual(parsePose(sample), { timestamp: 1700000000.125, position: [1, -2, 0.3], quaternion: [0.8, 0, 0, 0.6] });
-  const valid = JSON.parse(sample);
-  for (const invalid of [null, {}, { ...valid, timestamp: '1' }, { ...valid, position: [1, 2] },
-    { ...valid, position: [1, null, 3] }, { ...valid, quaternion: [0, 0, 0, 0] },
-    { ...valid, quaternion: [0, 0, 1] }]) {
-    assert.throws(() => parsePose(JSON.stringify(invalid)));
+test('pose validation keys poses by subject, preserves units and WXYZ order, and normalizes orientation', () => {
+  assert.deepEqual(parsePoses(JSON.stringify({ cf: pose, wand: normalized })), new Map([['cf', normalized], ['wand', normalized]]));
+  for (const invalid of [null, [], {}, pose, { '': pose }, { cf: null }, { cf: pose, wand: {} },
+    { cf: { ...pose, timestamp: '1' } }, { cf: { ...pose, position: [1, 2] } },
+    { cf: { ...pose, position: [1, null, 3] } }, { cf: { ...pose, quaternion: [0, 0, 0, 0] } },
+    { cf: { ...pose, quaternion: [0, 0, 1] } }]) {
+    assert.throws(() => parsePoses(JSON.stringify(invalid)));
   }
-  assert.throws(() => parsePose(sample.replace('1700000000.125', '1e400')));
-  assert.throws(() => parsePose('not JSON'));
+  assert.throws(() => parsePoses(sample.replace('1700000000.125', '1e400')));
+  assert.throws(() => parsePoses('not JSON'));
+});
+
+test('the connection follows the first subject and ignores frames without it', async t => {
+  const { client, sockets, advance } = setup(t);
+  await client.connect(DEFAULT_POSE_URL);
+  const [socket] = sockets;
+  socket.open();
+  socket.send(JSON.stringify({ cf: pose, wand: { ...pose, timestamp: 1 } }));
+  assert.equal(client.snapshot.subject, 'cf');
+  assert.deepEqual(client.snapshot.pose, normalized);
+  advance(1000);
+  socket.send(JSON.stringify({ wand: { ...pose, timestamp: 2 } }));
+  assert.equal(client.snapshot.state, 'stale');
+  assert.deepEqual(client.snapshot.pose, normalized);
+  socket.send(JSON.stringify({ wand: pose, cf: { ...pose, timestamp: 3 } }));
+  assert.equal(client.snapshot.state, 'live');
+  assert.equal(client.snapshot.pose.timestamp, 3);
+  await client.connect(DEFAULT_POSE_URL);
+  assert.equal(client.snapshot.subject, null);
+  sockets[1].open();
+  sockets[1].send(JSON.stringify({ wand: pose }));
+  assert.equal(client.snapshot.subject, 'wand');
 });
 
 test('health check precedes the socket; receipt age marks stale poses and fresh samples recover', async t => {
@@ -110,7 +134,7 @@ test('reconnect ignores callbacks from the previous socket', async t => {
   oldSocket.onerror();
   oldSocket.onclose();
   assert.equal(client.snapshot.state, 'live');
-  assert.deepEqual(client.snapshot.pose, parsePose(sample));
+  assert.deepEqual(client.snapshot.pose, normalized);
 });
 
 test('invalid frames close the stream and clear the previous pose', async t => {
@@ -122,7 +146,7 @@ test('invalid frames close the stream and clear the previous pose', async t => {
     socket.send();
     socket.send(data);
     assert.equal(client.snapshot.state, 'error');
-    assert.match(client.snapshot.message, /invalid pose/);
+    assert.match(client.snapshot.message, /invalid pose message/);
     assert.equal(client.snapshot.pose, null);
     assert.equal(socket.closed, true);
   }

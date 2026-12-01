@@ -24,7 +24,7 @@ export function mountPosePanel(root, log) {
 
   function render() {
     frame = null;
-    const { state, message, pose, age } = client.snapshot;
+    const { state, message, subject, pose, age } = client.snapshot;
     root.dataset.state = state;
     text(stateLabel, state.toUpperCase());
     address.disabled = client.active;
@@ -32,7 +32,7 @@ export function mountPosePanel(root, log) {
     text(status, ({ disconnected: 'Start the local pose server, then connect.',
       connecting: 'Connecting… Allow local network access if prompted.',
       waiting: 'Connected. Waiting for the first pose…',
-      live: 'Receiving poses.', stale: 'Pose stream is stale. Waiting for a new sample.', error: message })[state]);
+      live: `Receiving ${subject}.`, stale: `${subject} is stale. Waiting for a new sample.`, error: message })[state]);
     text(ageLabel, age === null ? 'No samples' : `${(age / 1000).toFixed(1)} s since last pose`);
     text(timestamp, pose ? `${pose.timestamp.toFixed(3)} s` : '—');
     const values = pose ? [...pose.position, ...pose.quaternion] : [];

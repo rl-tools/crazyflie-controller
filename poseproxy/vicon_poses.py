@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Emit one Vicon body's poses as newline-delimited JSON for pose_server.py."""
+"""Emit Vicon subjects' poses as newline-delimited {subject: pose} JSON for pose_server.py."""
 
 import argparse
 from contextlib import closing
@@ -35,52 +35,93 @@ def frames(sdk, host):
         client.disconnect()
 
 
+def subject_names(client):
+    return [client.get_subject_name(index) for index in range(client.get_subject_count())]
+
+
 def list_objects(sdk, host):
     with closing(frames(sdk, host)) as stream:
         client, _ = next(stream)
-        return [client.get_subject_name(index)
-                for index in range(client.get_subject_count())]
+        return subject_names(client)
 
 
-def poses(sdk, host, subject, segment=None):
+def resolve_segments(client, subjects, segment):
+    available = subject_names(client)
+    missing = [subject for subject in subjects if subject not in available]
+    if missing:
+        raise RuntimeError(f"Vicon subjects not found: {', '.join(missing)}. "
+                           f"Available: {', '.join(available) or 'none'}")
+    segments = {}
+    for subject in subjects:
+        segments[subject] = segment or client.get_subject_root_segment_name(subject)
+        if not segments[subject]:
+            raise RuntimeError(f"Vicon subject {subject!r} has no root segment")
+    return segments
+
+
+def read_pose(client, subject, segment, timestamp):
+    position = client.get_segment_global_translation(subject, segment)
+    rotation = client.get_segment_global_quaternion(subject, segment)
+    # The wrapper returns None for occluded or unavailable segment data.
+    if position is None or rotation is None:
+        return None
+    try:
+        tx, ty, tz = map(float, position)
+        w, x, y, z = map(float, rotation)
+        if not all(map(math.isfinite, (tx, ty, tz, w, x, y, z))):
+            raise ValueError("pose values must be finite")
+    except (TypeError, ValueError, OverflowError) as error:
+        print(f"Skipping invalid pose: {subject}: {error}", file=sys.stderr)
+        return None
+    return {
+        "timestamp": timestamp,
+        "position": [tx * 0.001, ty * 0.001, tz * 0.001],
+        "quaternion": [w, x, y, z],
+    }
+
+
+def poses(sdk, host, subjects, segment=None):
+    """Yield one {subject: pose} message per frame with every visible subject."""
     with closing(frames(sdk, host)) as stream:
+        segments = None
         for client, timestamp in stream:
-            if segment is None:
-                segment = client.get_subject_root_segment_name(subject)
-                if not segment:
-                    raise RuntimeError(f"Vicon subject {subject!r} has no root segment")
-            position = client.get_segment_global_translation(subject, segment)
-            rotation = client.get_segment_global_quaternion(subject, segment)
-            # The wrapper returns None for occluded or unavailable segment data.
-            if position is None or rotation is None:
-                continue
-            try:
-                tx, ty, tz = map(float, position)
-                w, x, y, z = map(float, rotation)
-                if not all(map(math.isfinite, (tx, ty, tz, w, x, y, z))):
-                    raise ValueError("pose values must be finite")
-            except (TypeError, ValueError, OverflowError) as error:
-                print(f"Skipping invalid pose: {error}", file=sys.stderr)
-                continue
-            yield {
-                "timestamp": timestamp,
-                "position": [tx * 0.001, ty * 0.001, tz * 0.001],
-                "quaternion": [w, x, y, z],
-            }
+            if segments is None:
+                segments = resolve_segments(client, subjects, segment)
+            message = {}
+            for subject, subject_segment in segments.items():
+                pose = read_pose(client, subject, subject_segment, timestamp)
+                if pose is not None:
+                    message[subject] = pose
+            if message:
+                yield message
+
+
+def parse_subjects(value):
+    subjects = [subject.strip() for subject in value.split(",")]
+    if not all(subjects):
+        raise argparse.ArgumentTypeError("subject names must be non-empty")
+    return list(dict.fromkeys(subjects))
 
 
 def add_arguments(parser):
     parser.add_argument("--host", required=True, help="Vicon host[:port] (default port: 801)")
-    parser.add_argument("--subject", default="crazyflie")
-    parser.add_argument("--segment", help="Default: subject's root segment")
+    parser.add_argument("--subject", dest="subjects", type=parse_subjects, default="crazyflie",
+                        metavar="NAMES", help="Comma-separated subject names (default: crazyflie)")
+    parser.add_argument("--segment", help="Default: subject's root segment (single subject only)")
     parser.add_argument("--list", action="store_true", dest="list_objects",
                         help="List current object (subject) names and exit")
+
+
+def check_arguments(parser, args):
+    if args.segment is not None and len(args.subjects) > 1:
+        parser.error("--segment requires a single --subject")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     add_arguments(parser)
     args = parser.parse_args()
+    check_arguments(parser, args)
     try:
         import pyvicon_datastream as sdk
     except ImportError:
@@ -95,9 +136,9 @@ def main():
             if not names:
                 print("No objects found.", file=sys.stderr)
             return
-        stream = poses(sdk, args.host, args.subject, args.segment)
-        for pose in stream:
-            print(json.dumps(pose, allow_nan=False), flush=True)
+        stream = poses(sdk, args.host, args.subjects, args.segment)
+        for message in stream:
+            print(json.dumps(message, allow_nan=False), flush=True)
     except (KeyboardInterrupt, BrokenPipeError):
         pass
     except (RuntimeError, ValueError) as error:

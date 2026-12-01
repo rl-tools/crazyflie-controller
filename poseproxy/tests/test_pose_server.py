@@ -18,34 +18,45 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 POSE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(POSE_DIR))
-from pose_server import PoseServer, encode_pose
+from pose_server import PoseServer, encode_poses
 from vicon_poses import main as vicon_main, poses
 
 
 POSE = {"timestamp": 1789600000.125, "position": [1, 2, 3], "quaternion": [1, 0, 0, 0]}
+SUBJECT = "crazyflie"
+
+
+def message(**changes):
+    return {SUBJECT: {**POSE, **changes}}
 ORIGIN = "https://rc.rl.tools"
 
 
 class FormatTests(unittest.TestCase):
     def test_normalizes_quaternion_and_preserves_pose(self):
-        result = json.loads(encode_pose({**POSE, "quaternion": [2, 0, 0, 2]}))
+        encoded = json.loads(encode_poses({**message(quaternion=[2, 0, 0, 2]), "wand": POSE}))
+        self.assertEqual(list(encoded), [SUBJECT, "wand"])
+        self.assertEqual(encoded["wand"], POSE)
+        result = encoded[SUBJECT]
         self.assertEqual(result["position"], POSE["position"])
         self.assertEqual(result["timestamp"], POSE["timestamp"])
         self.assertAlmostEqual(result["quaternion"][0], 2 ** -0.5)
         self.assertEqual(result["quaternion"][1:3], [0, 0])
         self.assertAlmostEqual(result["quaternion"][3], 2 ** -0.5)
 
-    def test_rejects_invalid_measurements(self):
+    def test_rejects_invalid_messages(self):
         invalid = [
-            None, [], {}, {**POSE, "position": [1, 2]},
-            {**POSE, "position": [1, float("nan"), 3]},
-            {**POSE, "quaternion": [0, 0, 0, 0]},
-            {**POSE, "quaternion": [0, 0, 0, float("inf")]},
-            {**POSE, "timestamp": True}, {**POSE, "timestamp": "123"},
+            None, [], {}, POSE, {"": POSE}, {1: POSE}, {SUBJECT: None},
+            {**message(), "wand": {**POSE, "position": [1, 2]}},
+            message(position=[1, float("nan"), 3]),
+            message(quaternion=[0, 0, 0, 0]),
+            message(quaternion=[0, 0, 0, float("inf")]),
+            message(timestamp=True), message(timestamp="123"),
         ]
         for value in invalid:
             with self.subTest(value=value), self.assertRaises(ValueError):
-                encode_pose(value)
+                encode_poses(value)
+        with self.assertRaisesRegex(ValueError, "^wand: position must be"):
+            encode_poses({**message(), "wand": {**POSE, "position": [1, 2]}})
 
 
 class ViconTests(unittest.TestCase):
@@ -54,6 +65,8 @@ class ViconTests(unittest.TestCase):
         client = sdk.PyViconDatastream.return_value
         for method in ("connect", "enable_segment_data", "set_stream_mode", "set_axis_mapping", "get_frame"):
             getattr(client, method).return_value = sdk.Result.Success
+        client.get_subject_count.return_value = 2
+        client.get_subject_name.side_effect = ["drone", "wand"].__getitem__
         client.get_subject_root_segment_name.return_value = "root"
         client.get_segment_global_translation.side_effect = [None, [1000, -2000, 500]]
         client.get_segment_global_quaternion.return_value = [0.5, 0.5, -0.5, 0.5]
@@ -61,8 +74,10 @@ class ViconTests(unittest.TestCase):
 
     def test_occlusion_units_order_and_cleanup(self):
         sdk, client = self.make_sdk()
-        stream = poses(sdk, "vicon:801", "drone")
-        pose = next(stream)
+        stream = poses(sdk, "vicon:801", ["drone"])
+        frame = next(stream)
+        self.assertEqual(list(frame), ["drone"])
+        pose = frame["drone"]
         self.assertEqual(pose["position"], [1, -2, 0.5])
         self.assertEqual(pose["quaternion"], client.get_segment_global_quaternion.return_value)
         self.assertGreater(pose["timestamp"], 0)
@@ -74,11 +89,39 @@ class ViconTests(unittest.TestCase):
         stream.close()
         client.disconnect.assert_called_once()
 
+    def test_frames_carry_every_visible_subject(self):
+        sdk, client = self.make_sdk()
+        client.get_segment_global_translation.side_effect = [None, [0, 0, 1000], [1000, 0, 0], [0, 1000, 0]]
+        stream = poses(sdk, "vicon", ["drone", "wand"])
+        first, second = next(stream), next(stream)
+        self.assertEqual(list(first), ["wand"])
+        self.assertEqual(first["wand"]["position"], [0, 0, 1])
+        self.assertEqual(list(second), ["drone", "wand"])
+        self.assertEqual(second["drone"]["position"], [1, 0, 0])
+        self.assertEqual(second["wand"]["position"], [0, 1, 0])
+        self.assertEqual(client.get_subject_root_segment_name.call_count, 2)
+        stream.close()
+
+    def test_segment_override_skips_root_lookup(self):
+        sdk, client = self.make_sdk()
+        stream = poses(sdk, "vicon", ["drone"], "body")
+        next(stream)
+        client.get_segment_global_translation.assert_called_with("drone", "body")
+        client.get_subject_root_segment_name.assert_not_called()
+        stream.close()
+
+    def test_missing_subjects_are_reported_with_available_names(self):
+        sdk, client = self.make_sdk()
+        with self.assertRaisesRegex(RuntimeError, "not found: crazyflie, cf2. Available: drone, wand$"):
+            next(poses(sdk, "vicon", ["drone", "crazyflie", "cf2"]))
+        client.get_segment_global_translation.assert_not_called()
+        client.disconnect.assert_called_once()
+
     def test_source_failure_is_reported_and_disconnected(self):
         sdk, client = self.make_sdk()
         client.get_frame.return_value = sdk.Result.NotConnected
         with self.assertRaisesRegex(RuntimeError, "get frame failed"):
-            next(poses(sdk, "vicon", "drone"))
+            next(poses(sdk, "vicon", ["drone"]))
         client.disconnect.assert_called_once()
 
     def run_list_command(self, sdk):
@@ -148,15 +191,15 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         return connect(self.url, origin=ORIGIN, proxy=None, **kwargs)
 
     async def test_fanout_without_replaying_stale_poses(self):
-        await self.server.publish(encode_pose(POSE))
+        await self.server.publish(encode_poses(message()))
         async with self.connect() as first, self.connect() as second:
             with self.assertRaises(asyncio.TimeoutError):
                 await asyncio.wait_for(first.recv(), 0.05)
-            next_pose = {**POSE, "timestamp": POSE["timestamp"] + 1}
-            await self.server.publish(encode_pose(next_pose))
+            next_message = message(timestamp=POSE["timestamp"] + 1)
+            await self.server.publish(encode_poses(next_message))
             for client in (first, second):
                 received = json.loads(await asyncio.wait_for(client.recv(), 1))
-                self.assertEqual(received, next_pose)
+                self.assertEqual(received, next_message)
 
     async def test_health_cors_and_origin_rejection(self):
         headers, body = await http_get(self.port)
@@ -164,7 +207,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"Access-Control-Allow-Origin: {ORIGIN}", headers)
         self.assertEqual(headers.lower().count("content-type:"), 1)
         self.assertEqual(json.loads(body), {"last_pose_age_s": None})
-        await self.server.publish(encode_pose(POSE))
+        await self.server.publish(encode_poses(message()))
         _, body = await http_get(self.port)
         self.assertGreaterEqual(json.loads(body)["last_pose_age_s"], 0)
         headers, _ = await http_get(self.port, origin="https://unapproved.example")
@@ -179,7 +222,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_client_cannot_inject_poses(self):
         async with self.connect() as client:
-            await client.send(json.dumps(POSE))
+            await client.send(json.dumps(message()))
             with self.assertRaises(ConnectionClosed):
                 await asyncio.wait_for(client.recv(), 1)
             self.assertEqual(client.close_code, 1008)
@@ -204,15 +247,15 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         task = asyncio.create_task(self.server.handle(SlowClient()))
         try:
             async with self.connect() as fast:
-                await self.server.publish(encode_pose(POSE))
+                await self.server.publish(encode_poses(message()))
                 await asyncio.wait_for(blocked.wait(), 1)
                 await asyncio.wait_for(fast.recv(), 1)
                 for timestamp in (2, 3, 4):
-                    await self.server.publish(encode_pose({**POSE, "timestamp": timestamp}))
-                self.assertEqual(json.loads(await asyncio.wait_for(fast.recv(), 1))["timestamp"], 4)
+                    await self.server.publish(encode_poses(message(timestamp=timestamp)))
+                self.assertEqual(json.loads(await asyncio.wait_for(fast.recv(), 1)), message(timestamp=4))
                 release.set()
-                self.assertEqual((await asyncio.wait_for(received.get(), 1))["timestamp"], POSE["timestamp"])
-                self.assertEqual((await asyncio.wait_for(received.get(), 1))["timestamp"], 4)
+                self.assertEqual(await asyncio.wait_for(received.get(), 1), message())
+                self.assertEqual(await asyncio.wait_for(received.get(), 1), message(timestamp=4))
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -240,7 +283,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.fail("server did not start")
 
     async def test_cat_flushes_one_json_object_per_line(self):
-        samples = [POSE, {**POSE, "timestamp": POSE["timestamp"] + 1, "quaternion": [0.8, 0, 0, 0.6]}]
+        samples = [message(), {**message(timestamp=POSE["timestamp"] + 1, quaternion=[0.8, 0, 0, 0.6]), "wand": POSE}]
 
         async def stream(websocket):
             for sample in samples:
@@ -299,19 +342,21 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
                 def get_subject_name(self, index): return ["crazyflie", "wand"][index]
                 def get_subject_root_segment_name(self, subject): return "body"
                 def get_segment_global_translation(self, subject, segment):
-                    assert subject == "test-drone" and segment == "body"
-                    return [1000, -2000, 500]
+                    assert segment == "body"
+                    return {"crazyflie": [1000, -2000, 500], "wand": [0, 0, 0]}[subject]
                 def get_segment_global_quaternion(self, subject, segment):
+                    if subject == "wand":
+                        return [0, 0, 0, 1]
                     return next(self.invalid_rotations, [1, 0, 0, 0])
                 def disconnect(self): pass
         '''))
         return {**os.environ, "PYTHONPATH": directory.name}
 
-    async def test_vicon_subcommand_streams_valid_pose_after_invalid_frames(self):
+    async def test_vicon_subcommand_streams_subjects_after_invalid_frames(self):
         env = self.fake_sdk()
         process, port = await self.launch(
             "--allow-origin", "http://before.test", "vicon", "--host", "stream",
-            "--subject", "test-drone", "--segment", "body", "--bind", "127.0.0.1",
+            "--subject", "crazyflie, wand", "--bind", "127.0.0.1",
             "--allow-origin", "http://after.test", env=env,
         )
         try:
@@ -319,17 +364,23 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
                 headers, _ = await http_get(port, origin=origin)
                 self.assertIn("200 OK", headers)
             async with connect(f"ws://127.0.0.1:{port}/pose", origin=ORIGIN, proxy=None) as client:
-                pose = json.loads(await asyncio.wait_for(client.recv(), 2))
-                self.assertEqual(pose["position"], [1, -2, 0.5])
-                self.assertEqual(pose["quaternion"], [1, 0, 0, 0])
+                # Frames with an invalid crazyflie pose carry only the wand.
+                for _ in range(10):
+                    received = json.loads(await asyncio.wait_for(client.recv(), 2))
+                    if "crazyflie" in received:
+                        break
+                self.assertEqual(list(received), ["crazyflie", "wand"])
+                self.assertEqual(received["crazyflie"]["position"], [1, -2, 0.5])
+                self.assertEqual(received["crazyflie"]["quaternion"], [1, 0, 0, 0])
+                self.assertEqual(received["wand"]["quaternion"], [0, 0, 0, 1])
         finally:
             # End the fake stream without a platform-specific signal.
             Path(env["PYTHONPATH"], "pyvicon_datastream.stop").touch()
             stdout, stderr = await asyncio.wait_for(process.communicate(), 4)
         self.assertEqual(process.returncode, 0, stderr.decode())
         self.assertEqual(stdout, b"")
-        self.assertIn(b"Skipping invalid pose: pose values must be finite", stderr)
-        self.assertIn(b"Skipping invalid pose: quaternion must have a finite, nonzero norm", stderr)
+        self.assertIn(b"Skipping invalid pose: crazyflie: pose values must be finite", stderr)
+        self.assertIn(b"Skipping invalid pose: crazyflie: quaternion must have a finite, nonzero norm", stderr)
 
     async def test_vicon_list_exits_without_starting_a_websocket_server(self):
         process = await self.start("vicon", "--host", "stream", "--list", env=self.fake_sdk())
@@ -362,8 +413,10 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             _, stderr = await asyncio.wait_for(process.communicate(), 4)
             self.assertEqual(process.returncode, 0, stderr.decode())
 
-    async def test_vicon_rejects_missing_host_and_conflicting_demo_before_starting(self):
-        for args in [("vicon",), ("--demo", "vicon", "--host", "unused")]:
+    async def test_vicon_rejects_invalid_arguments_before_starting(self):
+        for args in [("vicon",), ("--demo", "vicon", "--host", "unused"),
+                     ("vicon", "--host", "unused", "--subject", "a,,b"),
+                     ("vicon", "--host", "unused", "--subject", "a,b", "--segment", "body")]:
             process = await self.start(*args)
             _, stderr = await asyncio.wait_for(process.communicate(), 3)
             self.assertEqual(process.returncode, 2)
@@ -372,9 +425,10 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_stdin_validation_streaming_and_eof(self):
         process, port = await self.launch()
         async with connect(f"ws://127.0.0.1:{port}/pose", origin=ORIGIN, proxy=None) as client:
-            process.stdin.write(b"not json\n" + b"x" * 5000 + b"\n" + json.dumps(POSE).encode() + b"\n")
+            process.stdin.write(b"not json\n" + b"x" * 5000 + b"\n" + json.dumps(POSE).encode() + b"\n"
+                                + json.dumps(message()).encode() + b"\n")
             await process.stdin.drain()
-            self.assertEqual(json.loads(await asyncio.wait_for(client.recv(), 2)), POSE)
+            self.assertEqual(json.loads(await asyncio.wait_for(client.recv(), 2)), message())
             process.stdin.close()
             await asyncio.wait_for(process.wait(), 3)
             self.assertEqual(process.returncode, 0)
@@ -384,8 +438,8 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_demo_and_shutdown_with_open_stdin(self):
         process, port = await self.launch("--demo", "--rate", "50")
         async with connect(f"ws://127.0.0.1:{port}/pose", origin=ORIGIN, proxy=None) as client:
-            first = json.loads(await asyncio.wait_for(client.recv(), 2))
-            second = json.loads(await asyncio.wait_for(client.recv(), 2))
+            first = json.loads(await asyncio.wait_for(client.recv(), 2))["demo"]
+            second = json.loads(await asyncio.wait_for(client.recv(), 2))["demo"]
             self.assertGreater(second["timestamp"], first["timestamp"])
             self.assertEqual(first["position"][2], 1)
             self.assertAlmostEqual(sum(q*q for q in first["quaternion"]), 1)

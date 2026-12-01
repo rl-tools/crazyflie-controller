@@ -16,7 +16,7 @@ import time
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed, WebSocketException
-from vicon_poses import add_arguments as add_vicon_arguments
+from vicon_poses import add_arguments as add_vicon_arguments, check_arguments as check_vicon_arguments
 
 
 LOG = logging.getLogger("pose_server")
@@ -27,8 +27,8 @@ DEFAULT_ORIGINS = (
 )
 
 
-def encode_pose(pose):
-    """Validate the common pose format and normalize its wxyz quaternion."""
+def normalize_pose(pose):
+    """Validate one pose and normalize its wxyz quaternion."""
     def number(value):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError("pose values must be numbers")
@@ -51,11 +51,26 @@ def encode_pose(pose):
     norm = math.hypot(*quaternion)
     if norm == 0 or not math.isfinite(norm):
         raise ValueError("quaternion must have a finite, nonzero norm")
-    return json.dumps({
+    return {
         "timestamp": timestamp,
         "position": position,
         "quaternion": [value / norm for value in quaternion],
-    }, separators=(",", ":"), allow_nan=False)
+    }
+
+
+def encode_poses(poses):
+    """Validate and encode a {subject: pose} message."""
+    if not isinstance(poses, dict) or not poses:
+        raise ValueError("message must be a non-empty JSON object of subject poses")
+    normalized = {}
+    for subject, pose in poses.items():
+        if not isinstance(subject, str) or not subject:
+            raise ValueError("subject names must be non-empty strings")
+        try:
+            normalized[subject] = normalize_pose(pose)
+        except ValueError as error:
+            raise ValueError(f"{subject}: {error}") from None
+    return json.dumps(normalized, separators=(",", ":"), allow_nan=False)
 
 
 class PoseServer:
@@ -65,7 +80,7 @@ class PoseServer:
         self.last_received = None
 
     async def publish(self, message):
-        """Publish an encoded pose on the event loop; retain one pending pose/client."""
+        """Publish an encoded message on the event loop; retain one pending message/client."""
         self.last_received = time.monotonic()
         for queue in self.clients:
             if queue.full():
@@ -135,7 +150,7 @@ class PoseServer:
 
 def parse_pose_line(line):
     try:
-        return encode_pose(json.loads(line))
+        return encode_poses(json.loads(line))
     except (ValueError, OverflowError, RecursionError) as error:
         LOG.warning("Skipping invalid pose: %s", error)
         return None
@@ -180,11 +195,11 @@ async def demo(server, rate):
     start = time.monotonic()
     while True:
         angle = (time.monotonic() - start) * 0.5
-        await server.publish(encode_pose({
+        await server.publish(encode_poses({"demo": {
             "timestamp": time.time(),
             "position": [0.5 * math.cos(angle), 0.5 * math.sin(angle), 1.0],
             "quaternion": [math.cos(angle / 2), 0.0, 0.0, math.sin(angle / 2)],
-        }))
+        }}))
         await asyncio.sleep(1 / rate)
 
 
@@ -193,10 +208,10 @@ async def cat(url):
         async for message in websocket:
             if not isinstance(message, str):
                 raise ValueError("Expected a JSON text message from the pose stream")
-            pose = json.loads(message)
-            if not isinstance(pose, dict):
+            poses = json.loads(message)
+            if not isinstance(poses, dict):
                 raise ValueError("Expected a JSON object from the pose stream")
-            line = json.dumps(pose, separators=(",", ":"), allow_nan=False)
+            line = json.dumps(poses, separators=(",", ":"), allow_nan=False)
             try:
                 print(line, flush=True)
             except BrokenPipeError:
@@ -209,7 +224,7 @@ async def vicon(args, server=None):
     # The native SDK can hold the GIL while waiting for frames. Keep it in a
     # separate process so HTTP/WebSocket requests and shutdown stay responsive.
     command = [sys.executable, "-u", str(Path(__file__).with_name("vicon_poses.py")),
-               "--host", args.host, "--subject", args.subject]
+               "--host", args.host, "--subject", ",".join(args.subjects)]
     if args.segment is not None:
         command.extend(["--segment", args.segment])
     if args.list_objects:
@@ -310,13 +325,15 @@ def main():
     cat_parser = sources.add_parser("cat", help="Write a running pose stream to stdout as JSONL")
     cat_parser.add_argument("url", nargs="?", default="ws://127.0.0.1:8765/pose",
                             help="Pose WebSocket URL (default: %(default)s)")
-    vicon_parser = sources.add_parser("vicon", help="Stream a Vicon body, or list available objects")
+    vicon_parser = sources.add_parser("vicon", help="Stream Vicon subjects, or list available objects")
     add_vicon_arguments(vicon_parser)
     server_arguments(vicon_parser, subcommand=True)
     args = parser.parse_args()
     args.allow_origin.extend(getattr(args, "source_origins", []))
     if args.source is not None and args.demo:
         parser.error("--demo cannot be combined with a subcommand")
+    if args.source == "vicon":
+        check_vicon_arguments(vicon_parser, args)
     if not 0 <= args.port <= 65535:
         parser.error("port must be between 0 and 65535")
     if not math.isfinite(args.rate) or args.rate <= 0:
