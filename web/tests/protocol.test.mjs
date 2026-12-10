@@ -339,3 +339,20 @@ test('hold stream targets 50 ms intervals and stops after a scheduler stall', as
   assert.equal(stream.active, false);
   assert.match(errors[0].message, /paused too long/);
 });
+
+test('learned triggers use writes without response when supported, parameter writes still wait for confirmation', async () => {
+  const fake = fakeBluetooth();
+  const client = new CrazyflieBluetooth(fake);
+  await client.connect();
+  try {
+    const fastWrites = [];
+    client.raw.properties = { writeWithoutResponse: true };
+    client.raw.writeValueWithoutResponse = async bytes => { fastWrites.push(bytes); };
+    await client.send(LEARNED_PACKET);
+    await client.writeParameter(parameterCommand('rlt.gate', 'uint8', '1'));
+    client.raw.properties.writeWithoutResponse = false;
+    await client.send(LEARNED_PACKET);
+    assert.deepEqual(fastWrites, [LEARNED_PACKET]);
+    assert.deepEqual(fake.writes.at(-1).value, LEARNED_PACKET);
+  } finally { client.disconnect(); }
+});

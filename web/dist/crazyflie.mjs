@@ -213,7 +213,11 @@ export class CrazyflieBluetooth {
         if (!allowed()) return false;
         if (generation !== this.generation) throw new Error('Bluetooth disconnected.');
         const characteristic = frame.uuid === CRTP ? this.raw : this.up;
-        await characteristic.writeValueWithResponse(frame.bytes);
+        if (packet === LEARNED_PACKET && characteristic.properties?.writeWithoutResponse && characteristic.writeValueWithoutResponse) {
+          await characteristic.writeValueWithoutResponse(frame.bytes);
+        } else {
+          await characteristic.writeValueWithResponse(frame.bytes);
+        }
         this.lastSend = performance.now();
       }
       return true;
