@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+from itertools import count
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import signal
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -43,6 +45,10 @@ class FormatTests(unittest.TestCase):
         self.assertEqual(result["quaternion"][1:3], [0, 0])
         self.assertAlmostEqual(result["quaternion"][3], 2 ** -0.5)
 
+    def test_preserves_optional_frame(self):
+        self.assertEqual(json.loads(encode_poses(message(frame=7))), message(frame=7))
+        self.assertNotIn("frame", json.loads(encode_poses(message()))[SUBJECT])
+
     def test_rejects_invalid_messages(self):
         invalid = [
             None, [], {}, POSE, {"": POSE}, {1: POSE}, {SUBJECT: None},
@@ -51,6 +57,7 @@ class FormatTests(unittest.TestCase):
             message(quaternion=[0, 0, 0, 0]),
             message(quaternion=[0, 0, 0, float("inf")]),
             message(timestamp=True), message(timestamp="123"),
+            message(frame=True), message(frame=-1), message(frame=1.0), message(frame="1"), message(frame=None),
         ]
         for value in invalid:
             with self.subTest(value=value), self.assertRaises(ValueError):
@@ -68,6 +75,8 @@ class ViconTests(unittest.TestCase):
         client.get_subject_count.return_value = 2
         client.get_subject_name.side_effect = ["drone", "wand"].__getitem__
         client.get_subject_root_segment_name.return_value = "root"
+        client.get_frame_number.side_effect = count(100)
+        client.get_latency_total.return_value = 0.004
         client.get_segment_global_translation.side_effect = [None, [1000, -2000, 500]]
         client.get_segment_global_quaternion.return_value = [0.5, 0.5, -0.5, 0.5]
         return sdk, client
@@ -75,12 +84,17 @@ class ViconTests(unittest.TestCase):
     def test_occlusion_units_order_and_cleanup(self):
         sdk, client = self.make_sdk()
         stream = poses(sdk, "vicon:801", ["drone"])
+        before = time.time()
         frame = next(stream)
+        after = time.time()
         self.assertEqual(list(frame), ["drone"])
         pose = frame["drone"]
         self.assertEqual(pose["position"], [1, -2, 0.5])
         self.assertEqual(pose["quaternion"], client.get_segment_global_quaternion.return_value)
-        self.assertGreater(pose["timestamp"], 0)
+        # The occluded first frame is 100; the timestamp is receipt minus SDK latency.
+        self.assertEqual(pose["frame"], 101)
+        self.assertLessEqual(before - 0.004, pose["timestamp"])
+        self.assertLessEqual(pose["timestamp"], after - 0.004)
         self.assertEqual(client.get_frame.call_count, 2)
         client.set_buffer_size.assert_called_once_with(1)
         client.set_axis_mapping.assert_called_once_with(
@@ -97,6 +111,8 @@ class ViconTests(unittest.TestCase):
         self.assertEqual(list(first), ["wand"])
         self.assertEqual(first["wand"]["position"], [0, 0, 1])
         self.assertEqual(list(second), ["drone", "wand"])
+        self.assertEqual((first["wand"]["frame"], second["drone"]["frame"], second["wand"]["frame"]), (100, 101, 101))
+        self.assertEqual(second["drone"]["timestamp"], second["wand"]["timestamp"])
         self.assertEqual(second["drone"]["position"], [1, 0, 0])
         self.assertEqual(second["wand"]["position"], [0, 1, 0])
         self.assertEqual(client.get_subject_root_segment_name.call_count, 2)
@@ -330,7 +346,11 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
                 def set_buffer_size(self, size): pass
                 def set_stream_mode(self, mode): return Result.Success
                 def set_axis_mapping(self, *axes): return Result.Success
+                frame = 0
+                def get_frame_number(self): return self.frame
+                def get_latency_total(self): return 0.005
                 def get_frame(self):
+                    self.frame += 1
                     if Path(__file__).with_suffix(".stop").exists():
                         raise SystemExit(0)
                     if self.host == "blocked":
@@ -370,6 +390,9 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
                     if "crazyflie" in received:
                         break
                 self.assertEqual(list(received), ["crazyflie", "wand"])
+                self.assertGreaterEqual(received["crazyflie"]["frame"], 3)
+                self.assertEqual(received["crazyflie"]["frame"], received["wand"]["frame"])
+                self.assertEqual(received["crazyflie"]["timestamp"], received["wand"]["timestamp"])
                 self.assertEqual(received["crazyflie"]["position"], [1, -2, 0.5])
                 self.assertEqual(received["crazyflie"]["quaternion"], [1, 0, 0, 0])
                 self.assertEqual(received["wand"]["quaternion"], [0, 0, 0, 1])

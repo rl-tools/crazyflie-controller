@@ -29,8 +29,10 @@ def frames(sdk, host):
             if result == sdk.Result.NoFrame:
                 time.sleep(0.001)
                 continue
+            received = time.time()
             check(result, "get frame")
-            yield client, time.time()
+            yield client, {"timestamp": received - client.get_latency_total(),
+                           "frame": client.get_frame_number()}
     finally:
         client.disconnect()
 
@@ -59,7 +61,7 @@ def resolve_segments(client, subjects, segment):
     return segments
 
 
-def read_pose(client, subject, segment, timestamp):
+def read_pose(client, subject, segment, stamp):
     position = client.get_segment_global_translation(subject, segment)
     rotation = client.get_segment_global_quaternion(subject, segment)
     # The wrapper returns None for occluded or unavailable segment data.
@@ -74,7 +76,7 @@ def read_pose(client, subject, segment, timestamp):
         print(f"Skipping invalid pose: {subject}: {error}", file=sys.stderr)
         return None
     return {
-        "timestamp": timestamp,
+        **stamp,
         "position": [tx * 0.001, ty * 0.001, tz * 0.001],
         "quaternion": [w, x, y, z],
     }
@@ -84,12 +86,12 @@ def poses(sdk, host, subjects, segment=None):
     """Yield one {subject: pose} message per frame with every visible subject."""
     with closing(frames(sdk, host)) as stream:
         segments = None
-        for client, timestamp in stream:
+        for client, stamp in stream:
             if segments is None:
                 segments = resolve_segments(client, subjects, segment)
             message = {}
             for subject, subject_segment in segments.items():
-                pose = read_pose(client, subject, subject_segment, timestamp)
+                pose = read_pose(client, subject, subject_segment, stamp)
                 if pose is not None:
                     message[subject] = pose
             if message:

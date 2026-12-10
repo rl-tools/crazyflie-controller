@@ -37,11 +37,12 @@ The default URL is `ws://127.0.0.1:8765/pose`. Ctrl-C stops the client.
 Connect to `ws://127.0.0.1:8765/pose`. Each text message maps subject names to poses:
 
 ```json
-{"crazyflie":{"timestamp":1789600000.125,"position":[0.1,-0.2,0.5],"quaternion":[1,0,0,0]}}
+{"crazyflie":{"timestamp":1789600000.125,"frame":184223,"position":[0.1,-0.2,0.5],"quaternion":[1,0,0,0]}}
 ```
 
 - Subject names are non-empty strings. The Vicon adapter uses the `--subject` names; the demo uses `demo`.
-- `timestamp`: Unix seconds when the producer received the sample.
+- `timestamp`: Unix seconds when the sample was captured, as estimated by the producer. Vicon: receipt time minus the SDK's reported total latency.
+- `frame` (optional): non-negative integer frame counter of the mocap system, shared by all subjects of a message. Gaps reveal dropped frames; frame differences divided by the capture rate give jitter-free sample intervals.
 - `position`: meters, right-handed world frame: X forward, Y left, Z up.
 - `quaternion`: normalized `[w,x,y,z]`, rotating body-local vectors into world coordinates.
 

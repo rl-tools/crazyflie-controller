@@ -45,17 +45,19 @@ def normalize_pose(pose):
 
     if not isinstance(pose, dict):
         raise ValueError("pose must be a JSON object")
-    timestamp = number(pose.get("timestamp"))
-    position = vector("position", 3)
+    normalized = {"timestamp": number(pose.get("timestamp"))}
+    if "frame" in pose:
+        frame = pose["frame"]
+        if isinstance(frame, bool) or not isinstance(frame, int) or frame < 0:
+            raise ValueError("frame must be a non-negative integer")
+        normalized["frame"] = frame
+    normalized["position"] = vector("position", 3)
     quaternion = vector("quaternion", 4)
     norm = math.hypot(*quaternion)
     if norm == 0 or not math.isfinite(norm):
         raise ValueError("quaternion must have a finite, nonzero norm")
-    return {
-        "timestamp": timestamp,
-        "position": position,
-        "quaternion": [value / norm for value in quaternion],
-    }
+    normalized["quaternion"] = [value / norm for value in quaternion]
+    return normalized
 
 
 def encode_poses(poses):
